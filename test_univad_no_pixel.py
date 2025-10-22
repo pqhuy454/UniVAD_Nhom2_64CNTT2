@@ -45,24 +45,17 @@ def cal_score(obj):
     table.append(obj)
     for idxes in range(len(results["cls_names"])):
         if results["cls_names"][idxes] == obj:
-            # gt_px.append(results["imgs_masks"][idxes].squeeze(1).numpy())
-            # pr_px.append(results["anomaly_maps"][idxes])
             gt_sp.append(results["gt_sp"][idxes])
             pr_sp.append(results["pr_sp"][idxes])
-    # gt_px = np.array(gt_px)
     gt_sp = np.array(gt_sp)
-    # pr_px = np.array(pr_px)
     pr_sp = np.array(pr_sp)
 
     auroc_sp = roc_auc_score(gt_sp, pr_sp)
-    # auroc_px = roc_auc_score(gt_px.ravel(), pr_px.ravel())
 
     table.append(str(np.round(auroc_sp * 100, decimals=1)))
-    # table.append(str(np.round(auroc_px * 100, decimals=1)))
 
     table_ls.append(table)
     auroc_sp_ls.append(auroc_sp)
-    # auroc_px_ls.append(auroc_px)
 
 
 if __name__ == "__main__":
@@ -124,7 +117,7 @@ if __name__ == "__main__":
     for arg in vars(args):
         logger.info(f"{arg}: {getattr(args, arg)}")
 
-    UniVAD_model = UniVAD(image_size=args.image_size).to(device)
+    UniVAD_model = UniVAD(image_size=args.image_size).to(device).half()
 
     # dataset
     transform = transforms.Compose(
@@ -134,7 +127,7 @@ if __name__ == "__main__":
         ]
     )
 
-    gaussion_filter = torchvision.transforms.GaussianBlur(3, 4.0)
+    gaussian_filter = torchvision.transforms.GaussianBlur(3, 4.0)
 
     if dataset_name == "mvtec":
         test_data = MVTecDataset(
@@ -161,52 +154,52 @@ if __name__ == "__main__":
         )
     elif dataset_name == "brainmri":
         test_data = BrainMRIDataset(
-        root="./data/BrainMRI",
-        transform=transform,
-        target_transform=transform,
-        aug_rate=-1,
-        mode="test",
-    )
+            root="./data/BrainMRI",
+            transform=transform,
+            target_transform=transform,
+            aug_rate=-1,
+            mode="test",
+        )
     elif dataset_name == "his":
         test_data = HISDataset(
-        root="./data/HIS",
-        transform=transform,
-        target_transform=transform,
-        aug_rate=-1,
-        mode="test",
-    )
+            root="./data/HIS",
+            transform=transform,
+            target_transform=transform,
+            aug_rate=-1,
+            mode="test",
+        )
     elif dataset_name == "resc":
         test_data = RESCDataset(
-        root="./data/RESC",
-        transform=transform,
-        target_transform=transform,
-        aug_rate=-1,
-        mode="test",
-    )
+            root="./data/RESC",
+            transform=transform,
+            target_transform=transform,
+            aug_rate=-1,
+            mode="test",
+        )
     elif dataset_name == "chestxray":
         test_data = ChestXrayDataset(
-        root="./data/ChestXray",
-        transform=transform,
-        target_transform=transform,
-        aug_rate=-1,
-        mode="test",
-    )
+            root="./data/ChestXray",
+            transform=transform,
+            target_transform=transform,
+            aug_rate=-1,
+            mode="test",
+        )
     elif dataset_name == "oct17":
         test_data = OCT17Dataset(
-        root="./data/OCT17",
-        transform=transform,
-        target_transform=transform,
-        aug_rate=-1,
-        mode="test",
-    )
+            root="./data/OCT17",
+            transform=transform,
+            target_transform=transform,
+            aug_rate=-1,
+            mode="test",
+        )
     elif dataset_name == "liverct":
         test_data = LiverCTDataset(
-        root="./data/LiverCT",
-        transform=transform,
-        target_transform=transform,
-        aug_rate=-1,
-        mode="test",
-    )
+            root="./data/LiverCT",
+            transform=transform,
+            target_transform=transform,
+            aug_rate=-1,
+            mode="test",
+        )
     else:
         raise NotImplementedError("Dataset not supported")
 
@@ -231,7 +224,7 @@ if __name__ == "__main__":
     )
 
     for items in tqdm(test_dataloader):
-        image = items["img"].to(device)
+        image = items["img"].to(device).to(torch.float16)
         image_pil = items["img_pil"]
         image_path = items["img_path"][0]
 
@@ -239,15 +232,9 @@ if __name__ == "__main__":
             if args.class_name not in image_path:
                 continue
 
-            
         cls_name = items["cls_name"][0]
         results["cls_names"].append(cls_name)
-        # gt_mask = items["img_mask"]
-        # gt_mask[gt_mask > 0.5], gt_mask[gt_mask <= 0.5] = 1, 0
-        # results["imgs_masks"].append(gt_mask)  # px
         results["gt_sp"].append(items["anomaly"].item())
-
-        
 
         if cls_name != cls_last:
             if dataset_name == "mvtec":
@@ -302,38 +289,36 @@ if __name__ == "__main__":
                 files = sorted(os.listdir(dir))[:k_shot]
                 normal_image_paths = [os.path.join(dir, file) for file in files]
 
-            # normal_image_path = normal_image_paths[:k_shot]
             normal_images = torch.cat(
                 [
                     image_transform(Image.open(x).convert("RGB")).unsqueeze(0)
                     for x in normal_image_paths
                 ],
                 dim=0,
-            ).to(device)
+            ).to(device).to(torch.float16)
 
             setup_data = {
                 "few_shot_samples": normal_images,
                 "dataset_category": cls_name.replace(" ", "_"),
                 "image_path": normal_image_paths,
             }
-            UniVAD_model.setup(setup_data)
+            with torch.autocast(device_type='cuda'):
+                UniVAD_model.setup(setup_data)
             cls_last = cls_name
 
         with torch.no_grad():
-
-            pred_value = UniVAD_model(image, image_path, image_pil)
+            with torch.autocast(device_type='cuda'):
+                pred_value = UniVAD_model(image, image_path, image_pil)
             anomaly_score, anomaly_map = (
                 pred_value["pred_score"],
                 pred_value["pred_mask"],
             )
-            # results["anomaly_maps"].append(anomaly_map.detach().cpu().numpy())
             overall_anomaly_score = anomaly_score.item()
             results["pr_sp"].append(overall_anomaly_score)
 
     # metrics
     table_ls = []
     auroc_sp_ls = []
-    auroc_px_ls = []
 
     threads = [None] * 20
     idx = 0

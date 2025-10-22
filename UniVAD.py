@@ -45,9 +45,23 @@ i_std = np.array(IMAGENET_STD)
 i_std = i_std[:, None, None]
 
 
+def chunked_max_cosine_similarity(queries, refs, dim=-1, chunk_size=8192):
+    queries = F.normalize(queries, dim=dim)
+    refs = F.normalize(refs, dim=dim)
+    max_sim = torch.full((queries.shape[0],), float('-inf'), device=queries.device, dtype=queries.dtype)
+    for start in range(0, refs.shape[0], chunk_size):
+        end = min(start + chunk_size, refs.shape[0])
+        chunk_refs = refs[start:end]
+        sim = queries @ chunk_refs.T
+        chunk_max = sim.max(dim=1).values
+        max_sim = torch.max(max_sim, chunk_max)
+    return max_sim
+
+
 def get_heatmaps(img, query_feature, net, color_tensor):
     with torch.no_grad():
-        feats1, f1_lowdim = net(img.cuda())
+        with torch.autocast(device_type='cuda'):
+            feats1, f1_lowdim = net(img.cuda().to(torch.float16))
     sfeats1 = query_feature
     attn_intra = torch.einsum(
         "nchw,ncij->nhwij", F.normalize(sfeats1, dim=1), F.normalize(feats1, dim=1)
@@ -55,12 +69,12 @@ def get_heatmaps(img, query_feature, net, color_tensor):
     attn_intra -= attn_intra.mean([3, 4], keepdims=True)
     attn_intra = attn_intra.clamp(0).squeeze(0)
     heatmap_intra = (
-        F.interpolate(attn_intra, img.shape[2:], mode="bilinear", align_corners=True)
+        F.interpolate(attn_intra.to(torch.float32), img.shape[2:], mode="bilinear", align_corners=True)
         .squeeze(0)
         .detach()
         .cpu()
     )
-    img_crf = img.squeeze()
+    img_crf = img.squeeze().to(torch.float32)
     crf_result = dense_crf(img_crf, heatmap_intra)
     heatmap_intra = torch.from_numpy(crf_result)
     heatmap = heatmap_intra.argmax(dim=0)
@@ -80,20 +94,100 @@ def see_image(data, heatmap, savepath, heatmap_intra):
         heat = np.round(heat * 128).astype(np.uint8)
         cv2.imwrite(f"{savepath}/heatresult{i}.jpg", heat)
 
+def save_anomaly_map(tensor_data, image_path, suffix, output_dir_base="./intermediate_outputs"):
+    """Hàm chuyên dụng để lưu các ANOMALY MAPS (heatmap)."""
+    import cv2
+    import numpy as np
+    import os
+    import torch # Thêm import torch
+
+    # Chuyển đổi tensor sang float32 để tương thích OpenCV
+    numpy_data = tensor_data.clone().detach().cpu().to(torch.float32).squeeze().numpy()
+
+    # Chốt an toàn
+    if numpy_data.size == 0 or np.any(np.isnan(numpy_data)) or np.any(np.isinf(numpy_data)):
+        print(f"⚠️ Cảnh báo: Dữ liệu map không hợp lệ cho ảnh '{os.path.basename(image_path)}' (suffix: {suffix}). Bỏ qua.")
+        return
+
+    # Tạo đường dẫn
+    try:
+        relative_path = image_path.split(os.path.join('data', 'mvtec_loco_caption') + os.sep)[1]
+    except IndexError:
+        relative_path = os.path.basename(image_path)
+    relative_dir = os.path.dirname(relative_path)
+    base_filename = os.path.basename(relative_path)
+    name_only = os.path.splitext(base_filename)[0]
+    full_output_dir = os.path.join(output_dir_base, relative_dir)
+    os.makedirs(full_output_dir, exist_ok=True)
+    save_path = os.path.join(full_output_dir, f"{name_only}_{suffix}.png")
+
+    # Lưu heatmap
+    heatmap_normalized = cv2.normalize(numpy_data, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
+    output_image = cv2.applyColorMap(heatmap_normalized, cv2.COLORMAP_JET)
+    cv2.imwrite(save_path, output_image)
+
+
+def save_component_visualization(base_image_tensor, masks, image_path, suffix, output_dir_base="./intermediate_outputs"):
+    """Hàm chuyên dụng để vẽ và lưu các COMPONENTS (mask màu) lên ảnh gốc."""
+    import cv2
+    import numpy as np
+    import os
+    import torch # Thêm import torch
+
+    # 1. Chuẩn bị ảnh nền (de-normalize)
+    numpy_img = base_image_tensor.clone().detach().cpu().squeeze().to(torch.float32).numpy()
+    numpy_img_rgb = np.transpose(numpy_img, (1, 2, 0))
+    mean = np.array([0.485, 0.456, 0.406])
+    std = np.array([0.229, 0.224, 0.225])
+    image_to_display_rgb = np.clip(((numpy_img_rgb * std + mean) * 255), 0, 255).astype(np.uint8)
+    image_to_display_bgr = cv2.cvtColor(image_to_display_rgb, cv2.COLOR_RGB2BGR)
+    
+    overlay_image = image_to_display_bgr.copy()
+
+    # 2. Bảng màu (định dạng BGR của OpenCV)
+    colors = [
+        (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0),
+        (255, 0, 255), (0, 255, 255), (128, 0, 255), (255, 128, 0)
+    ]
+
+    # 3. Vẽ từng component lên ảnh
+    for i, mask in enumerate(masks):
+        if mask.size == 0: continue
+        color = colors[i % len(colors)]
+        colored_mask_layer = np.zeros_like(overlay_image)
+        colored_mask_layer[mask.astype(bool)] = color
+        # Trộn lớp màu component vào ảnh với độ trong suốt 50%
+        overlay_image = cv2.addWeighted(overlay_image, 1.0, colored_mask_layer, 0.5, 0)
+
+    # 4. Tạo đường dẫn và lưu ảnh
+    try:
+        relative_path = image_path.split(os.path.join('data', 'mvtec_loco_caption') + os.sep)[1]
+    except IndexError:
+        relative_path = os.path.basename(image_path)
+    relative_dir = os.path.dirname(relative_path)
+    base_filename = os.path.basename(relative_path)
+    name_only = os.path.splitext(base_filename)[0]
+    full_output_dir = os.path.join(output_dir_base, relative_dir)
+    os.makedirs(full_output_dir, exist_ok=True)
+    save_path = os.path.join(full_output_dir, f"{name_only}_{suffix}.png")
+    
+    cv2.imwrite(save_path, overlay_image)
+
+
 class UniVAD(nn.Module):
 
-    def __init__(self, image_size=224) -> None:
+    def __init__(self, image_size=448) -> None:
         super().__init__()
 
         clip_name = "ViT-L-14-336"
         self.image_size = image_size
         pretrained = "openai"
         device = torch.device("cuda")
-        self.out_layers = [6, 12, 18, 24]
+        self.out_layers = [6, 12]
 
         self.clip_model, _, self.preprocess = open_clip.create_model_and_transforms(
             clip_name, self.image_size, pretrained=pretrained
-        )  # CLIP
+        )
 
         self.dino_net = DinoFeaturizer()
         self.dinov2_net = torch.hub.load(
@@ -102,8 +196,12 @@ class UniVAD(nn.Module):
 
         self.cfa = CFA()
 
-        self.clip_model.to(device)
+        self.clip_model.to(device).half()
         self.clip_model.eval()
+
+        self.dino_net.to(device).half()
+        self.dinov2_net.to(device).half()
+        self.cfa.to(device).half()
 
         self.tokenizer = open_clip.get_tokenizer(clip_name)
         self.device = device
@@ -133,7 +231,6 @@ class UniVAD(nn.Module):
 
         transform_ce_clip = transforms.Compose(
             [
-                # transforms.ToTensor(),
                 transforms.Normalize(
                     mean=(0.48145466, 0.4578275, 0.40821073),
                     std=(0.26862954, 0.26130258, 0.27577711),
@@ -143,13 +240,11 @@ class UniVAD(nn.Module):
 
         transform_ce_dino = transforms.Compose(
             [
-                # transforms.ToTensor(),
                 transforms.Normalize(
                     mean=IMAGENET_MEAN, std=IMAGENET_STD
                 ),
             ]
         )
-
 
         self.config = {}
         self.config["com_config"] = {}
@@ -160,32 +255,34 @@ class UniVAD(nn.Module):
             self.config["com_config"], clip_model=self.clip_model, dino_model=self.dinov2_net
         )
 
-        self.decoder = LinearLayer()
+        self.decoder = LinearLayer().to(device).half()
 
         with torch.no_grad():
-            self.text_prompts = encode_text_with_prompt_ensemble(
-                self.clip_model, ["object"], self.tokenizer, self.device
-            )
+            with torch.autocast(device_type='cuda'):
+                self.text_prompts = encode_text_with_prompt_ensemble(
+                    self.clip_model, ["object"], self.tokenizer, self.device
+                )
 
     def forward(
         self, batch: torch.Tensor, image_path, image_pil=None
     ) -> dict[str, torch.Tensor]:
-
+        
         clip_transformed_image = self.transform_clip(batch)
         dino_transformed_image = self.transform_dino(batch)
 
         with torch.no_grad():
-            image_features, patch_tokens = self.clip_model.encode_image(
-                clip_transformed_image, self.out_layers
-            )
+            with torch.autocast(device_type='cuda'):
+                image_features, patch_tokens = self.clip_model.encode_image(
+                    clip_transformed_image.to(torch.float16), self.out_layers
+                )
 
-            image_features = image_features[:, 0, :]
-            image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-            patch_tokens = self.decoder(patch_tokens)
-            dino_patch_tokens = self.dinov2_net.forward_features(
-                dino_transformed_image
-            )["x_norm_patchtokens"]
-            text_features = self.text_prompts["object"]
+                image_features = image_features[:, 0, :]
+                image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+                patch_tokens = self.decoder(patch_tokens)
+                dino_patch_tokens = self.dinov2_net.forward_features(
+                    dino_transformed_image.to(torch.float16)
+                )["x_norm_patchtokens"]
+                text_features = self.text_prompts["object"]
 
         global_score = (
             1
@@ -199,63 +296,67 @@ class UniVAD(nn.Module):
             if i % 2 == 0:
                 continue
             patch_tokens_reshaped = patch_tokens[i].view(
-                int((self.image_size / 14) ** 2), 1, 1024
+                int((self.image_size / 14) ** 2), 1024
             )
-            normal_tokens_reshaped = self.normal_patch_tokens[i].reshape(1, -1, 1024)
-            cosine_similarity_matrix = F.cosine_similarity(
-                patch_tokens_reshaped, normal_tokens_reshaped, dim=2
+            normal_tokens_reshaped = self.normal_patch_tokens[i].reshape(-1, 1024)
+            sim_max = chunked_max_cosine_similarity(
+                patch_tokens_reshaped, normal_tokens_reshaped, dim=1
             )
-            sim_max, _ = torch.max(cosine_similarity_matrix, dim=1)
             sims.append(sim_max)
         sim = torch.mean(torch.stack(sims, dim=0), dim=0).reshape(
             1, 1, int(self.image_size / 14), int(self.image_size / 14)
         )
         sim = F.interpolate(
-            sim, size=self.image_size, mode="bilinear", align_corners=True
-        )
+            sim.to(torch.float32), size=self.image_size, mode="bilinear", align_corners=True
+        ).to(torch.float16)
         anomaly_map_ret = 1 - sim
 
-        dino_patch_tokens_reshaped = dino_patch_tokens.view(-1, 1, 1536)
-        dino_normal_tokens_reshaped = self.normal_dino_patches.reshape(1, -1, 1536)
-        cosine_similarity_matrix = F.cosine_similarity(
-            dino_patch_tokens_reshaped, dino_normal_tokens_reshaped, dim=2
+        dino_patch_tokens_reshaped = dino_patch_tokens.view(-1, 1536)
+        dino_normal_tokens_reshaped = self.normal_dino_patches.reshape(-1, 1536)
+        sim_max_dino = chunked_max_cosine_similarity(
+            dino_patch_tokens_reshaped, dino_normal_tokens_reshaped, dim=1
         )
-        sim_max_dino, _ = torch.max(cosine_similarity_matrix, dim=1)
         sim_max_dino = sim_max_dino.reshape(
             1, 1, int(self.image_size / 14), int(self.image_size / 14)
         )
         sim_max_dino = F.interpolate(
-            sim_max_dino, size=self.image_size, mode="bilinear", align_corners=True
-        )
+            sim_max_dino.to(torch.float32), size=self.image_size, mode="bilinear", align_corners=True
+        ).to(torch.float16)
         anomaly_map_ret_dino = 1 - sim_max_dino
-
+        
+        structural_anomaly_map = (anomaly_map_ret + anomaly_map_ret_dino) / 2
+        save_anomaly_map(structural_anomaly_map, image_path, suffix="structural_map")
+        
         anomaly_map_vls = []
-        for layer in range(len(patch_tokens)):
-
-            if layer != 6:  # layer%2!=0:# (layer+1)//2!=0:
+        for idx, layer in enumerate(self.out_layers):
+            if layer != 6:
                 continue
-
-            patch_tokens[layer] = patch_tokens[layer] @ self.clip_model.visual.proj
-            patch_tokens[layer] = patch_tokens[layer] / patch_tokens[layer].norm(
-                dim=-1, keepdim=True
-            )
-            anomaly_map_vl = 100.0 * patch_tokens[layer] @ text_features
-            B, L, C = anomaly_map_vl.shape
-            H = int(np.sqrt(L))
-            anomaly_map_vl = F.interpolate(
-                anomaly_map_vl.permute(0, 2, 1).view(B, 2, H, H),
-                size=self.image_size,
-                mode="bilinear",
-                align_corners=True,
-            )
-            anomaly_map_vl = torch.softmax(anomaly_map_vl, dim=1)
-            anomaly_map_vl = (
-                anomaly_map_vl[:, 1, :, :] - anomaly_map_vl[:, 0, :, :] + 1
-            ) / 2
-            anomaly_map_vls.append(anomaly_map_vl)
-        anomaly_map_vls = torch.mean(
-            torch.stack(anomaly_map_vls, dim=0), dim=0
-        ).unsqueeze(1)
+            with torch.autocast(device_type='cuda'):
+                patch_tokens[idx] = patch_tokens[idx] @ self.clip_model.visual.proj
+                patch_tokens[idx] = patch_tokens[idx] / patch_tokens[idx].norm(
+                    dim=-1, keepdim=True
+                )
+                anomaly_map_vl = 100.0 * patch_tokens[idx] @ text_features
+                B, L, C = anomaly_map_vl.shape
+                H = int(np.sqrt(L))
+                anomaly_map_vl = F.interpolate(
+                    anomaly_map_vl.permute(0, 2, 1).view(B, 2, H, H).to(torch.float32),
+                    size=self.image_size,
+                    mode="bilinear",
+                    align_corners=True,
+                ).to(torch.float16)
+                anomaly_map_vl = torch.softmax(anomaly_map_vl, dim=1)
+                anomaly_map_vl = (
+                    anomaly_map_vl[:, 1, :, :] - anomaly_map_vl[:, 0, :, :] + 1
+                ) / 2
+                anomaly_map_vls.append(anomaly_map_vl)
+        
+        if not anomaly_map_vls:
+            anomaly_map_vls = torch.zeros((1, 1, self.image_size, self.image_size), device=self.device, dtype=torch.float16)
+        else:
+            anomaly_map_vls = torch.mean(
+                torch.stack(anomaly_map_vls, dim=0), dim=0
+            ).unsqueeze(1)
 
         if self.gate == object_type.TEXTURE:
 
@@ -263,6 +364,7 @@ class UniVAD(nn.Module):
                 anomaly_map_ret + anomaly_map_ret_dino + anomaly_map_vls
             ) / 3
 
+            
             if "HIS" in image_path:
                 return {
                     "pred_score": torch.tensor(anomaly_map_ret_all.mean().item()),
@@ -280,7 +382,6 @@ class UniVAD(nn.Module):
             .replace(".JPG", "/grounding_mask.png")
             .replace(".jpeg", "/grounding_mask.png")
         )
-        # print(query_sam_mask_path)
         query_tmp_mask = np.array(
             Image.open(query_sam_mask_path).resize((self.image_size, self.image_size))
         )
@@ -292,7 +393,11 @@ class UniVAD(nn.Module):
 
             anomaly_map_ret_part = torch.zeros(
                 (1, 1, int(self.image_size / 14), int(self.image_size / 14))
-            ).to(self.device)
+            ).to(self.device).to(torch.float16)
+
+            anomaly_map_ret_dino_part = torch.zeros(
+                (1, 1, int(self.image_size / 14), int(self.image_size / 14))
+            ).to(self.device).to(torch.float16)
 
             for query_sam_mask in query_sam_masks:
                 H, W = query_sam_mask.shape
@@ -302,44 +407,38 @@ class UniVAD(nn.Module):
                 )
                 thresh = torch.tensor(query_sam_mask).reshape(1, 1, H, W)
                 thresh = F.interpolate(
-                    thresh,
+                    thresh.to(torch.float32),
                     size=int(self.image_size / 14),
                     mode="bilinear",
                     align_corners=True,
-                ).reshape(int((self.image_size / 14) ** 2))
-                thresh[thresh > 0] = 1
+                ).reshape(int((self.image_size / 14) ** 2)).to(torch.float16)
+                thresh = (thresh > 0).to(torch.bool)
 
                 sims = []
                 for i in range(len(patch_tokens)):
                     if i % 2 == 0:
                         continue
                     patch_tokens_reshaped = patch_tokens[i].view(
-                        int((self.image_size / 14) ** 2), 1, 1024
-                    )[thresh > 0]
+                        int((self.image_size / 14) ** 2), 1024
+                    )[thresh]
                     normal_tokens_reshaped = self.normal_clip_part_patch_features[i][
                         0
-                    ].reshape(1, -1, 1024)
-                    cosine_similarity_matrix = F.cosine_similarity(
-                        patch_tokens_reshaped, normal_tokens_reshaped, dim=2
+                    ].reshape(-1, 1024)
+                    sim_max = chunked_max_cosine_similarity(
+                        patch_tokens_reshaped, normal_tokens_reshaped, dim=1
                     )
-                    sim_max, _ = torch.max(cosine_similarity_matrix, dim=1)
-                    # print(sim_max.max())
                     sims.append(sim_max)
                 sim = torch.mean(torch.stack(sims, dim=0), dim=0)
 
-                anomaly_map_ret_dino_part = torch.zeros(
-                    (1, 1, int(self.image_size / 14), int(self.image_size / 14))
-                ).to(self.device)
-                dino_patch_tokens_reshaped = dino_patch_tokens.view(-1, 1, 1536)[
-                    thresh > 0
+                dino_patch_tokens_reshaped = dino_patch_tokens.view(-1, 1536)[
+                    thresh
                 ]
                 dino_normal_tokens_reshaped = self.normal_dino_part_patch_features[
                     0
-                ].reshape(1, -1, 1536)
-                cosine_similarity_matrix = F.cosine_similarity(
-                    dino_patch_tokens_reshaped, dino_normal_tokens_reshaped, dim=2
+                ].reshape(-1, 1536)
+                sim_max_dino = chunked_max_cosine_similarity(
+                    dino_patch_tokens_reshaped, dino_normal_tokens_reshaped, dim=1
                 )
-                sim_max_dino, _ = torch.max(cosine_similarity_matrix, dim=1)
 
                 thresh = thresh.reshape(
                     (1, 1, int(self.image_size / 14), int(self.image_size / 14))
@@ -349,17 +448,17 @@ class UniVAD(nn.Module):
                 anomaly_map_ret_dino_part[thresh > 0] += 1 - sim_max_dino
 
             anomaly_map_ret_part = F.interpolate(
-                anomaly_map_ret_part,
+                anomaly_map_ret_part.to(torch.float32),
                 size=self.image_size,
                 mode="bilinear",
                 align_corners=True,
-            )
+            ).to(torch.float16)
             anomaly_map_ret_dino_part = F.interpolate(
-                anomaly_map_ret_dino_part,
+                anomaly_map_ret_dino_part.to(torch.float32),
                 size=self.image_size,
                 mode="bilinear",
                 align_corners=True,
-            )
+            ).to(torch.float16)
 
             anomaly_map_ret_all = (
                 (anomaly_map_ret + anomaly_map_ret_dino) / 2
@@ -376,7 +475,6 @@ class UniVAD(nn.Module):
                 self.color_tensor,
             )
 
-            # query_sam_masks = torch.tensor(query_sam_masks)
             gs_masks = torch.stack(query_sam_masks)
             cluster_masks = torch.stack(split_masks_from_one_mask_torch(heatmap + 1))
 
@@ -391,24 +489,18 @@ class UniVAD(nn.Module):
 
             anomaly_map_dist = torch.zeros((1, 1, self.image_size, self.image_size)).to(
                 self.device
-            )
+            ).to(torch.float16)
 
             query_mask_path = (
                 f"./heat_masks/{self.class_name}_heat/test/0/heatresult_refined.png"
             )
             query_tmp_mask = cv2.imread(query_mask_path, cv2.IMREAD_GRAYSCALE)
 
-            # query_tmp_mask = torch.tensor(query_tmp_mask)
-
             query_masks_capm, query_mask_idxs = split_masks_from_one_mask_with_bg(
                 query_tmp_mask
             )
 
-            # query_masks_capm = query_masks_capm
-
             query_masks, _ = split_masks_from_one_mask(query_tmp_mask)
-
-            # query_masks = query_masks
 
             kernel = np.ones((5, 5), np.uint8)
             query_masks_capm = [
@@ -418,14 +510,16 @@ class UniVAD(nn.Module):
                 cv2.dilate(mask, kernel, iterations=1) for mask in query_masks
             ]
 
+            save_component_visualization(batch, query_masks, image_path, "query_components")
+
             anomaly_map_ret_part = torch.zeros(
                 (1, 1, int(self.image_size / 14), int(self.image_size / 14))
-            ).to(self.device)
+            ).to(self.device).to(torch.float16)
             anomaly_map_ret_part = 100 + anomaly_map_ret_part
 
             anomaly_map_ret_dino_part = torch.zeros(
                 (1, 1, int(self.image_size / 14), int(self.image_size / 14))
-            ).to(self.device)
+            ).to(self.device).to(torch.float16)
             anomaly_map_ret_dino_part = 100 + anomaly_map_ret_dino_part
 
             for j in range(len(query_masks_capm)):
@@ -433,72 +527,71 @@ class UniVAD(nn.Module):
                 H, W = query_sam_mask.shape
                 thresh = torch.tensor(query_sam_mask).reshape(1, 1, H, W)
                 thresh = F.interpolate(
-                    thresh,
+                    thresh.to(torch.float32),
                     size=int(self.image_size / 14),
                     mode="bilinear",
                     align_corners=True,
-                ).reshape(int((self.image_size / 14) ** 2))
+                ).reshape(int((self.image_size / 14) ** 2)).to(torch.float16)
+                thresh = (thresh > 0).to(torch.bool)
 
                 if thresh.sum() < 1:
                     continue
-
-                thresh[thresh > 0] = 1
 
                 if self.normal_dino_part_patch_features[query_mask_idxs[j]] == []:
                     continue
 
                 sims = []
                 for i in range(len(patch_tokens)):
-                    if i % 2 == 0:  # (layer+1)//2!=0:
+                    if i % 2 == 0:
                         continue
                     patch_tokens_reshaped = patch_tokens[i].view(
-                        int((self.image_size / 14) ** 2), 1, 1024
-                    )[thresh > 0]
+                        int((self.image_size / 14) ** 2), 1024
+                    )[thresh]
                     normal_tokens_reshaped = self.normal_clip_part_patch_features[i][
                         query_mask_idxs[j]
-                    ].reshape(1, -1, 1024)
-                    cosine_similarity_matrix = F.cosine_similarity(
-                        patch_tokens_reshaped, normal_tokens_reshaped, dim=2
+                    ].reshape(-1, 1024)
+                    sim_max = chunked_max_cosine_similarity(
+                        patch_tokens_reshaped, normal_tokens_reshaped, dim=1
                     )
-                    sim_max, _ = torch.max(cosine_similarity_matrix, dim=1)
                     sims.append(sim_max)
-                sim = torch.mean(torch.stack(sims, dim=0), dim=0)
+                sim = torch.mean(torch.stack(sims, dim=0), dim=0).to(torch.float16)
 
-                dino_patch_tokens_reshaped = dino_patch_tokens.view(-1, 1, 1536)[
-                    thresh > 0
+                dino_patch_tokens_reshaped = dino_patch_tokens.view(-1, 1536)[
+                    thresh
                 ]
                 dino_normal_tokens_reshaped = self.normal_dino_part_patch_features[
                     query_mask_idxs[j]
-                ].reshape(1, -1, 1536)
-                cosine_similarity_matrix = F.cosine_similarity(
-                    dino_patch_tokens_reshaped, dino_normal_tokens_reshaped, dim=2
-                )
-                sim_max_dino, _ = torch.max(cosine_similarity_matrix, dim=1)
+                ].reshape(-1, 1536)
+                sim_max_dino = chunked_max_cosine_similarity(
+                    dino_patch_tokens_reshaped, dino_normal_tokens_reshaped, dim=1
+                ).to(torch.float16)
+
                 thresh = thresh.reshape(
                     (1, 1, int(self.image_size / 14), int(self.image_size / 14))
                 )
-                anomaly_map_ret_part[thresh > 0] = torch.min(
-                    1 - sim, anomaly_map_ret_part[thresh > 0]
-                )
-                anomaly_map_ret_dino_part[thresh > 0] = torch.min(
-                    1 - sim_max_dino, anomaly_map_ret_dino_part[thresh > 0]
-                )
+                with torch.autocast(device_type='cuda'):
+                    anomaly_map_ret_part[thresh > 0] = torch.min(
+                        (1 - sim).to(torch.float16), anomaly_map_ret_part[thresh > 0].to(torch.float16)
+                    )
+                    anomaly_map_ret_dino_part[thresh > 0] = torch.min(
+                        (1 - sim_max_dino).to(torch.float16), anomaly_map_ret_dino_part[thresh > 0].to(torch.float16)
+                    )
 
             anomaly_map_ret_part[anomaly_map_ret_part == 100] = 0
             anomaly_map_ret_dino_part[anomaly_map_ret_dino_part == 100] = 0
 
             anomaly_map_ret_part = F.interpolate(
-                anomaly_map_ret_part,
+                anomaly_map_ret_part.to(torch.float32),
                 size=self.image_size,
                 mode="bilinear",
                 align_corners=True,
-            )
+            ).to(torch.float16)
             anomaly_map_ret_dino_part = F.interpolate(
-                anomaly_map_ret_dino_part,
+                anomaly_map_ret_dino_part.to(torch.float32),
                 size=self.image_size,
                 mode="bilinear",
                 align_corners=True,
-            )
+            ).to(torch.float16)
 
             if image_pil is not None:
                 image = np.array(image_pil[0])
@@ -509,7 +602,8 @@ class UniVAD(nn.Module):
                     .resize((self.image_size, self.image_size))
                 )
 
-            features = self.component_feature_extractor.extract(image, query_masks)
+            with torch.autocast(device_type='cuda'):
+                features = self.component_feature_extractor.extract(image, query_masks)
 
             query_component_feats = {
                 "area": [],
@@ -540,59 +634,59 @@ class UniVAD(nn.Module):
                 "clip_image"
             ].transpose(0, 1)
 
-            # query_component_feats["dino_image"] = query_component_feats[
-            #     "dino_image"
-            # ].transpose(0, 1)
-
             for layer in range(query_component_feats["clip_image"].shape[0]):
-                query_component_feats["clip_image"][layer] = self.cfa(
-                    query_component_feats["clip_image"][layer]
-                )
+                with torch.autocast(device_type='cuda'):
+                    query_component_feats["clip_image"][layer] = self.cfa(
+                        query_component_feats["clip_image"][layer]
+                    )
 
-            query_component_feats["dino_image"] = self.cfa(
-                query_component_feats["dino_image"]
-            )
+            with torch.autocast(device_type='cuda'):
+                query_component_feats["dino_image"] = self.cfa(
+                    query_component_feats["dino_image"]
+                )
 
             for mask_idx in range(len(query_masks)):
                 query_mask = query_masks[mask_idx]
                 thresh_ori = torch.tensor(query_mask).reshape(
                     1, 1, self.image_size, self.image_size
                 )
-                sim_clip_component = F.cosine_similarity(
-                    query_component_feats["clip_image"][:, mask_idx, :]
-                    .unsqueeze(1)
-                    .unsqueeze(1),
-                    self.normal_component_feats["clip_image"].unsqueeze(1),
-                    dim=-1,
-                )
 
-                # print( query_component_feats["dino_image"][mask_idx].shape, self.normal_component_feats["dino_image"].shape)
+                sim_clip_per_layer = []
+                for l in range(query_component_feats["clip_image"].shape[0]):
+                    q_l = query_component_feats["clip_image"][l, mask_idx, :].unsqueeze(0)
+                    n_l = self.normal_component_feats["clip_image"][l]
+                    sim_l = chunked_max_cosine_similarity(q_l, n_l, dim=1)
+                    sim_clip_per_layer.append(sim_l)
+                sim_clip_component_max = torch.stack(sim_clip_per_layer)
+                dist_clip = torch.mean(1 - sim_clip_component_max).item()
 
-                sim_dino_component = F.cosine_similarity(
+                sim_dino_component_max = chunked_max_cosine_similarity(
                     query_component_feats["dino_image"][mask_idx].unsqueeze(0),
                     self.normal_component_feats["dino_image"],
-                    dim=1,
+                    dim=1
                 )
+                dist_dino = (1 - sim_dino_component_max).item()
 
-                # print(sim_dino_component.shape)
-
-                sim_geo = F.cosine_similarity(
-                    query_component_feats["geo"][mask_idx],
-                    self.normal_component_feats["geo"].unsqueeze(0),
-                    dim=2,
+                sim_geo_max = chunked_max_cosine_similarity(
+                    query_component_feats["geo"][mask_idx].unsqueeze(0),
+                    self.normal_component_feats["geo"],
+                    dim=1
                 )
-                dist = torch.mean(
-                    1 - sim_clip_component.max(dim=-1).values, dim=0
-                ).item()
-                dist += 1 - sim_dino_component.max().item()
-                dist += 1 - sim_geo.max().item()
+                dist_geo = (1 - sim_geo_max).item()
+
+                dist = dist_clip + dist_dino + dist_geo
                 anomaly_map_dist[thresh_ori > 0] += dist
+                
+            save_anomaly_map(anomaly_map_dist, image_path, suffix="logical_map")
+
 
             anomaly_map_ret_all = (
                 (anomaly_map_ret + anomaly_map_ret_dino) / 2
                 + (anomaly_map_ret_part + anomaly_map_ret_dino_part) / 2
                 + anomaly_map_vls
             ) / 3 + anomaly_map_dist / 2
+            
+            save_anomaly_map(anomaly_map_ret_all, image_path, suffix="vad_result")
 
         return {
             "pred_score": torch.tensor(anomaly_map_ret_all.max().item() + global_score),
@@ -642,12 +736,13 @@ class UniVAD(nn.Module):
         ]
         color_tensor = torch.tensor(color_list)
         color_tensor = color_tensor[:, :, None, None]
-        self.color_tensor = color_tensor.repeat(1, 1, self.image_size, self.image_size)
+        self.color_tensor = color_tensor.repeat(1, 1, self.image_size, self.image_size).to(self.device).to(torch.float16)
 
         grounded_sam_mask_paths = [
             ("./masks/" + image_path.split('/data/')[-1])
             .replace(".png", "/grounding_mask.png")
             .replace(".JPG", "/grounding_mask.png")
+            .replace(".jpeg", "/grounding_mask.png")
             for image_path in image_paths
         ]
         grounded_sam_masks = [
@@ -672,30 +767,26 @@ class UniVAD(nn.Module):
         else:
             self.gate = object_type.MULTI
 
-
         with torch.no_grad():
-            self.normal_image_features, self.normal_patch_tokens = (
-                self.clip_model.encode_image(
-                    clip_transformed_normal_image, self.out_layers
+            with torch.autocast(device_type='cuda'):
+                self.normal_image_features, self.normal_patch_tokens = (
+                    self.clip_model.encode_image(
+                        clip_transformed_normal_image.to(torch.float16), self.out_layers
+                    )
                 )
-            )
-            self.normal_image_features = self.normal_image_features[:, 0, :]
-            self.normal_image_features = (
-                self.normal_image_features / self.normal_image_features.norm()
-            )
+                self.normal_image_features = self.normal_image_features[:, 0, :]
+                self.normal_image_features = (
+                    self.normal_image_features / self.normal_image_features.norm(dim=-1, keepdim=True)
+                )
 
-            self.normal_patch_tokens = self.decoder(self.normal_patch_tokens)
-            self.normal_dino_patches = self.dinov2_net.forward_features(
-                dino_transformed_normal_image
-            )["x_norm_patchtokens"]
+                self.normal_patch_tokens = self.decoder(self.normal_patch_tokens)
+                self.normal_dino_patches = self.dinov2_net.forward_features(
+                    dino_transformed_normal_image.to(torch.float16)
+                )["x_norm_patchtokens"]
 
         self.normal_dino_part_patch_features = [[], [], [], [], [], [], [], [], [], []]
 
         self.normal_clip_part_patch_features = [
-            [[], [], [], [], [], [], [], [], [], []],
-            [[], [], [], [], [], [], [], [], [], []],
-            [[], [], [], [], [], [], [], [], [], []],
-            [[], [], [], [], [], [], [], [], [], []],
             [[], [], [], [], [], [], [], [], [], []],
             [[], [], [], [], [], [], [], [], [], []],
             [[], [], [], [], [], [], [], [], [], []],
@@ -710,12 +801,12 @@ class UniVAD(nn.Module):
                 )
                 thresh = torch.tensor(normal_sam_mask).reshape(1, 1, H, W)
                 thresh = F.interpolate(
-                    thresh,
+                    thresh.to(torch.float32),
                     size=int(self.image_size / 14),
                     mode="bilinear",
                     align_corners=True,
-                ).reshape(int((self.image_size // 14) ** 2))
-                thresh[thresh > 0] = 1
+                ).reshape(int((self.image_size // 14) ** 2)).to(torch.float16)
+                thresh = (thresh > 0).to(torch.bool)
 
                 selected_patch_features = self.normal_dino_patches[i][thresh]
                 self.normal_dino_part_patch_features[0].append(selected_patch_features)
@@ -748,7 +839,8 @@ class UniVAD(nn.Module):
 
                 for Img in dino_transformed_normal_image:
                     Img = Img.unsqueeze(0)
-                    feats0, f_lowdim = self.dino_net(Img)
+                    with torch.autocast(device_type='cuda'):
+                        feats0, f_lowdim = self.dino_net(Img.to(torch.float16))
                     feats = feats0.squeeze()
                     feats = feats.reshape(feats0.shape[1], -1).permute(1, 0)
                     feats_sample = greedsampler_perimg.run(feats)
@@ -770,7 +862,7 @@ class UniVAD(nn.Module):
                     kmeans = KMeans(init="k-means++", n_clusters=n_cluster)
                     c = kmeans.fit(train_features)
                     cluster_centers = torch.from_numpy(c.cluster_centers_)
-                    train_features_sampled = cluster_centers.to(self.device)
+                    train_features_sampled = cluster_centers.to(self.device).to(torch.float16)
                     train_features_sampled = train_features_sampled.unsqueeze(
                         0
                     ).unsqueeze(0)
@@ -818,7 +910,7 @@ class UniVAD(nn.Module):
             else:
                 self.train_features_sampled = torch.load(
                     f"./heat_masks/{self.class_name}_heat/train_features_sampled.pth"
-                )
+                ).to(torch.float16)
 
             self.normal_component_feats = {
                 "area": [],
@@ -853,19 +945,22 @@ class UniVAD(nn.Module):
                 normal_masks = [
                     cv2.dilate(mask, kernel, iterations=1) for mask in normal_masks
                 ]
+                
+                save_component_visualization(few_shot_samples[i].unsqueeze(0), normal_masks, image_paths[i], "normal_components")
+
 
                 for j in range(len(normal_mask_idxs)):
                     thresh = torch.tensor(normal_masks_capm[j]).reshape(1, 1, H, W)
                     thresh = F.interpolate(
-                        thresh,
+                        thresh.to(torch.float32),
                         size=int(self.image_size / 14),
                         mode="bilinear",
                         align_corners=True,
-                    ).reshape(int((self.image_size // 14) ** 2))
+                    ).reshape(int((self.image_size // 14) ** 2)).to(torch.float16)
+                    thresh = (thresh > 0).to(torch.bool)
 
                     if thresh.sum() < 1:
                         continue
-                    thresh[thresh > 0] = 1
 
                     selected_patch_features = self.normal_dino_patches[i][thresh]
                     self.normal_dino_part_patch_features[normal_mask_idxs[j]].append(
@@ -882,10 +977,11 @@ class UniVAD(nn.Module):
                             normal_mask_idxs[j]
                         ].append(selected_patch_features)
 
-                features = self.component_feature_extractor.extract(
-                    image,
-                    normal_masks,
-                )
+                with torch.autocast(device_type='cuda'):
+                    features = self.component_feature_extractor.extract(
+                        image,
+                        normal_masks,
+                    )
                 for feature_name in ["area", "color", "position", "clip_image", "dino_image"]:
                     self.normal_component_feats[feature_name].append(
                         features[feature_name]
@@ -919,14 +1015,15 @@ class UniVAD(nn.Module):
             )
 
             for layer in range(self.normal_component_feats["clip_image"].shape[0]):
-                self.normal_component_feats["clip_image"][layer] = self.cfa(
-                    self.normal_component_feats["clip_image"][layer]
+                with torch.autocast(device_type='cuda'):
+                    self.normal_component_feats["clip_image"][layer] = self.cfa(
+                        self.normal_component_feats["clip_image"][layer]
+                    )
+
+            with torch.autocast(device_type='cuda'):
+                self.normal_component_feats["dino_image"] = self.cfa(
+                    self.normal_component_feats["dino_image"]
                 )
-
-            self.normal_component_feats["dino_image"] = self.cfa(
-                self.normal_component_feats["dino_image"]
-            )
-
 
             self.normal_component_feats["geo"] = torch.cat(
                 [
@@ -941,6 +1038,7 @@ class UniVAD(nn.Module):
 def calculate_iou_torch(mask1, mask2):
     intersection = torch.sum((mask1 & mask2).float())
     return intersection
+
 
 def assign_fine_to_coarse_torch(coarse_masks, fine_masks):
     M, H, W = coarse_masks.shape
@@ -989,7 +1087,6 @@ class CFA(nn.Module):
         return normalized_adj
 
     def forward(self, tensor):
-        # print(tensor.shape)
         similarity_matrix = self._compute_similarity_matrix(tensor)
         normalized_adj_matrix = self._normalize_adjacency(similarity_matrix)
         aggregated_tensors = normalized_adj_matrix @ tensor

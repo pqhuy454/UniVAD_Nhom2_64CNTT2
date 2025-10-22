@@ -13,6 +13,7 @@ import math
 from PIL import Image
 from prefetch_generator import BackgroundGenerator
 from UniVAD import UniVAD
+from torch.cuda.amp import autocast   # ✅ Thêm FP16 support
 
 from datasets.mvtec import MVTecDataset
 from datasets.visa import VisaDataset
@@ -44,7 +45,7 @@ def cal_score(obj):
     pr_sp = []
 
     table.append(obj)
-    for idxes in range(len(results["cls_names"])):
+    for idxes in range(len(results["cls_names"])):  # results dùng global
         if results["cls_names"][idxes] == obj:
             gt_px.append(results["imgs_masks"][idxes].squeeze(1).numpy())
             pr_px.append(results["anomaly_maps"][idxes])
@@ -71,22 +72,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser("Test", add_help=True)
     parser.add_argument("--image_size", type=int, default=448, help="image size")
     parser.add_argument("--k_shot", type=int, default=1, help="k-shot")
-    parser.add_argument(
-        "--dataset", type=str, default="mvtec", help="train dataset name"
-    )
-    parser.add_argument(
-        "--data_path",
-        type=str,
-        default="./data/mvtec",
-        help="path to test dataset",
-    )
-    parser.add_argument(
-        "--save_path", type=str, default=f"./results/", help="path to save results"
-    )
-    parser.add_argument(
-        "--round", type=int, default=3, help="round"
-    )
-    parser.add_argument("--class_name", type=str, default="None", help="device")
+    parser.add_argument("--dataset", type=str, default="mvtec", help="train dataset name")
+    parser.add_argument("--data_path", type=str, default="./data/mvtec", help="path to test dataset")
+    parser.add_argument("--save_path", type=str, default=f"./results/", help="path to save results")
+    parser.add_argument("--round", type=int, default=3, help="round")
+    parser.add_argument("--class_name", type=str, default="None", help="class name")
     parser.add_argument("--device", type=str, default="cuda", help="device")
     args = parser.parse_args()
 
@@ -94,8 +84,8 @@ if __name__ == "__main__":
     dataset_dir = args.data_path
     device = args.device
     k_shot = args.k_shot
-
     image_size = args.image_size
+
     save_path = args.save_path + "/" + dataset_name + "/"
     if not os.path.exists(save_path):
         os.makedirs(save_path)
@@ -305,7 +295,6 @@ if __name__ == "__main__":
                 files = sorted(os.listdir(dir))[:k_shot]
                 normal_image_paths = [os.path.join(dir, file) for file in files]
 
-            # normal_image_path = normal_image_paths[:k_shot]
             normal_images = torch.cat(
                 [
                     image_transform(Image.open(x).convert("RGB")).unsqueeze(0)
@@ -319,12 +308,15 @@ if __name__ == "__main__":
                 "dataset_category": cls_name.replace(" ", "_"),
                 "image_path": normal_image_paths,
             }
-            UniVAD_model.setup(setup_data)
+            with torch.no_grad():
+                with autocast():   # ✅ setup với FP16
+                    UniVAD_model.setup(setup_data)
             cls_last = cls_name
 
         with torch.no_grad():
+            with autocast():   # ✅ forward với FP16
+                pred_value = UniVAD_model(image, image_path, image_pil)
 
-            pred_value = UniVAD_model(image, image_path, image_pil)
             anomaly_score, anomaly_map = (
                 pred_value["pred_score"],
                 pred_value["pred_mask"],
